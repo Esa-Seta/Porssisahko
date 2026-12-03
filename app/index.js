@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, AppState, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, useWindowDimensions, View } from 'react-native';
 import { LineChart } from 'react-native-chart-kit';
 
@@ -6,90 +7,158 @@ const API_URL = 'https://api.porssisahko.net/v2/latest-prices.json';
 const GREEN_COLOR = '#2e7d32';
 const RED_COLOR = '#d32f2f';
 
+// Raja, jonka ylittävä pörssihinta (snt/kWh, sis. alv) näytetään punaisena
+const HIGH_PRICE_THRESHOLD = 10;
+// Päiväsiirron aikaväli (tunnit, paikallista aikaa)
+const DAY_START_HOUR = 7;
+const DAY_END_HOUR = 22;
+
+const FETCH_TIMEOUT_MS = 10000;
+const CLOCK_TICK_MS = 30 * 1000;
+const SETTINGS_KEY = 'porssisahko.settings.v1';
+
+// Oletusarvot, joita käytetään kunnes käyttäjä muuttaa niitä (muutokset tallentuvat puhelimeen)
+const DEFAULT_SETTINGS = {
+  margin: '0.5',
+  transferDay: '5.11',
+  transferNight: '3.12',
+  fixedPrice: '12.0',
+};
+
+const toNumber = (text) => {
+  const n = parseFloat(String(text).replace(',', '.'));
+  return Number.isFinite(n) ? n : 0;
+};
+
+const isDayTime = (date) => {
+  const h = date.getHours();
+  return h >= DAY_START_HOUR && h < DAY_END_HOUR;
+};
+
+const pad2 = (n) => String(n).padStart(2, '0');
+const formatTime = (date) => `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+
+// Muuttaa API:n vastauksen aikajärjestykseen ja varmistaa, että jokaisella jaksolla on loppuaika.
+// Toimii sekä 15 minuutin että tunnin hinnoilla.
+const parsePrices = (rawList) => {
+  const list = rawList
+    .map((p) => ({
+      price: Number(p.price),
+      start: new Date(p.startDate),
+      end: p.endDate ? new Date(p.endDate) : null,
+    }))
+    .filter((p) => Number.isFinite(p.price) && !isNaN(p.start.getTime()))
+    .sort((a, b) => a.start - b.start);
+
+  list.forEach((p, i) => {
+    if (!p.end || isNaN(p.end.getTime())) {
+      const next = list[i + 1];
+      p.end = next ? next.start : new Date(p.start.getTime() + 15 * 60 * 1000);
+    }
+  });
+  return list;
+};
+
+function SettingInput({ label, value, onChange }) {
+  return (
+    <View style={styles.inputRow}>
+      <Text style={styles.inputLabel}>{label}</Text>
+      <TextInput
+        style={styles.input}
+        keyboardType="decimal-pad"
+        value={value}
+        onChangeText={onChange}
+        selectTextOnFocus
+      />
+    </View>
+  );
+}
+
 export default function App() {
+  const [prices, setPrices] = useState([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [rawPrices, setRawPrices] = useState([]);
-  const [currentPriceItem, setCurrentPriceItem] = useState(null);
-  
-  // KÄYTTÄJÄN ASETUKSET (Uudet oletusarvot)
-  const [margin, setMargin] = useState("0.5");
-  const [transferDay, setTransferDay] = useState("5.11");
-  const [transferNight, setTransferNight] = useState("3.12");
-  const [fixedPrice, setFixedPrice] = useState("12.0");
-  
+  const [error, setError] = useState(null);
+  const [lastFetched, setLastFetched] = useState(null);
+  const [now, setNow] = useState(() => new Date());
+  const [settings, setSettings] = useState(DEFAULT_SETTINGS);
+
+  const settingsLoaded = useRef(false);
   const appState = useRef(AppState.currentState);
   const { width, height } = useWindowDimensions();
   const isLandscape = width > height;
 
-  const fetchPrices = async (isManualRefresh = false) => {
+  // --- HINTOJEN HAKU ---
+  const fetchPrices = useCallback(async (isManualRefresh = false) => {
     if (isManualRefresh) setRefreshing(true);
-    else setLoading(true);
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 
     try {
       const response = await fetch(API_URL, {
-        headers: { 'User-Agent': 'PorssisahkoGraafiApp/1.5 (Mac; iOS)' }
+        signal: controller.signal,
+        headers: { 'User-Agent': 'PorssisahkoGraafiApp/1.6' },
       });
-
       if (!response.ok) throw new Error(`Palvelinvirhe: ${response.status}`);
+
       const json = await response.json();
-      if (!json.prices || json.prices.length === 0) throw new Error("Tyhjä data");
+      if (!Array.isArray(json.prices) || json.prices.length === 0) throw new Error('Palvelin palautti tyhjän hintalistan');
 
-      const now = new Date();
-      const currentHourStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), now.getHours());
-
-      const filtered = json.prices
-        .filter(item => new Date(item.startDate) >= currentHourStart)
-        .reverse();
-
-      setRawPrices(filtered);
-
-      const currentItem = json.prices.find(item => {
-        const d = new Date(item.startDate);
-        return d.getFullYear() === now.getFullYear() &&
-               d.getMonth() === now.getMonth() &&
-               d.getDate() === now.getDate() &&
-               d.getHours() === now.getHours();
-      });
-      
-      setCurrentPriceItem(currentItem ? currentItem : json.prices[0]);
-
-    } catch (error) {
-      console.log("Virhe:", error);
+      setPrices(parsePrices(json.prices));
+      setLastFetched(new Date());
+      setError(null);
+    } catch (e) {
+      // Vanhat hinnat jäävät näkyviin, käyttäjälle näytetään virhe
+      setError(e.name === 'AbortError' ? 'Aikakatkaisu – tarkista verkkoyhteys' : e.message);
     } finally {
+      clearTimeout(timeout);
       setLoading(false);
       setRefreshing(false);
+      setNow(new Date());
     }
-  };
+  }, []);
 
+  // Ensimmäinen haku + uusi haku aina kun appi palaa etualalle (taustalla, ilman koko ruudun latausta)
   useEffect(() => {
+    // fetchPrices asettaa tilan vasta verkkohaun jälkeen (await), joten tämä on tarkoituksellista
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     fetchPrices();
-    const subscription = AppState.addEventListener('change', nextAppState => {
+    const subscription = AppState.addEventListener('change', (nextAppState) => {
       if (appState.current.match(/inactive|background/) && nextAppState === 'active') {
         fetchPrices();
       }
       appState.current = nextAppState;
     });
-
     return () => subscription.remove();
+  }, [fetchPrices]);
+
+  // Kello: kuluva hinta ja kaavio päivittyvät, vaikka appi olisi auki pitkään
+  useEffect(() => {
+    const id = setInterval(() => setNow(new Date()), CLOCK_TICK_MS);
+    return () => clearInterval(id);
   }, []);
 
-  // --- HINTOJEN LASKENTALOGIIKKA ---
-  const calculateFinalPrice = (basePrice, dateString) => {
-    const date = new Date(dateString);
-    const hour = date.getHours();
-    
-    const numMargin = parseFloat(margin.replace(',', '.')) || 0;
-    const numTransferDay = parseFloat(transferDay.replace(',', '.')) || 0;
-    const numTransferNight = parseFloat(transferNight.replace(',', '.')) || 0;
+  // --- ASETUSTEN TALLENNUS ---
+  useEffect(() => {
+    AsyncStorage.getItem(SETTINGS_KEY)
+      .then((raw) => {
+        if (raw) setSettings({ ...DEFAULT_SETTINGS, ...JSON.parse(raw) });
+      })
+      .catch(() => {})
+      .finally(() => {
+        settingsLoaded.current = true;
+      });
+  }, []);
 
-    const isDayTime = hour >= 7 && hour < 22;
-    const transferCost = isDayTime ? numTransferDay : numTransferNight;
+  useEffect(() => {
+    if (!settingsLoaded.current) return;
+    AsyncStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)).catch(() => {});
+  }, [settings]);
 
-    return basePrice + numMargin + transferCost;
-  };
+  const updateSetting = (key) => (text) => setSettings((prev) => ({ ...prev, [key]: text }));
 
-  if (loading) {
+  if (loading && prices.length === 0) {
     return (
       <View style={styles.center}>
         <ActivityIndicator size="large" color={GREEN_COLOR} />
@@ -97,58 +166,81 @@ export default function App() {
     );
   }
 
-  // ALIN JA YLIN KOKONAISHINTA (Pörssisähkö + Marginaali + Siirto)
-  const finalPricesList = rawPrices.map(item => calculateFinalPrice(item.price, item.startDate));
-  const minPrice = finalPricesList.length > 0 ? Math.min(...finalPricesList) : 0;
-  const maxPrice = finalPricesList.length > 0 ? Math.max(...finalPricesList) : 0;
+  // --- HINTOJEN LASKENTALOGIIKKA ---
+  const margin = toNumber(settings.margin);
+  const transferDay = toNumber(settings.transferDay);
+  const transferNight = toNumber(settings.transferNight);
+  const fixedPrice = toNumber(settings.fixedPrice);
 
-  // VERTAILU KIINTEÄÄN SOPIMUKSEEN
-  const displayCurrentPrice = currentPriceItem ? calculateFinalPrice(currentPriceItem.price, currentPriceItem.startDate) : null;
-  const isCurrentPriceHigh = currentPriceItem && currentPriceItem.price >= 10;
-  
-  const currentHour = currentPriceItem ? new Date(currentPriceItem.startDate).getHours() : new Date().getHours();
-  const numTransferDay = parseFloat(transferDay.replace(',', '.')) || 0;
-  const numTransferNight = parseFloat(transferNight.replace(',', '.')) || 0;
-  const currentTransfer = (currentHour >= 7 && currentHour < 22) ? numTransferDay : numTransferNight;
+  const transferAt = (date) => (isDayTime(date) ? transferDay : transferNight);
+  const totalAt = (spot, date) => spot + margin + transferAt(date);
 
-  const numFixed = parseFloat(fixedPrice.replace(',', '.')) || 0;
-  
-  const totalPorssi = displayCurrentPrice !== null ? displayCurrentPrice : 0;
-  const totalKiintea = numFixed + currentTransfer;
-  
-  const priceDiff = totalPorssi - totalKiintea;
+  // Kuluva jakso (15 min tai tunti) – ei koskaan "lähin arvaus"
+  const currentItem = prices.find((p) => p.start <= now && now < p.end) || null;
 
-  // DATAN JA LABELIEN MUOTOILU
-  const totalItems = rawPrices.length;
-  const labelInterval = isLandscape ? 2 : (totalItems > 20 ? 4 : 2);
+  // Tulevat jaksot, mukaan lukien kuluvan tunnin alku tuntikeskiarvoa varten
+  const currentHourStart = new Date(now);
+  currentHourStart.setMinutes(0, 0, 0);
+  const upcoming = prices.filter((p) => p.end > currentHourStart);
 
-  const labels = rawPrices.map((item, index) => {
-    const itemDate = new Date(item.startDate);
-    const hours = itemDate.getHours();
-    const formattedHours = hours < 10 ? `0${hours}` : `${hours}`;
+  // Kaavioon tuntikeskiarvot: 15 min hinnoilla pisteitä olisi ~150, mikä on puhelimella sekava ja raskas
+  const hourly = [];
+  upcoming.forEach((p) => {
+    const hourStart = new Date(p.start);
+    hourStart.setMinutes(0, 0, 0);
+    const last = hourly[hourly.length - 1];
+    if (last && last.start.getTime() === hourStart.getTime()) {
+      last.sum += p.price;
+      last.count += 1;
+    } else {
+      hourly.push({ start: hourStart, sum: p.price, count: 1 });
+    }
+  });
+  const hourlyPoints = hourly.map((h) => {
+    const spot = h.sum / h.count;
+    return { start: h.start, spot, total: totalAt(spot, h.start) };
+  });
 
-    if (hours === 0 && index > 0) return `${itemDate.getDate()}.${itemDate.getMonth() + 1}.`;
-    if (index % labelInterval === 0 || index === totalItems - 1) return formattedHours;
+  // Alin ja ylin kokonaishinta tulevista jaksoista (tarkalla resoluutiolla)
+  const futureTotals = prices.filter((p) => p.end > now).map((p) => totalAt(p.price, p.start));
+  const minPrice = futureTotals.length > 0 ? Math.min(...futureTotals) : 0;
+  const maxPrice = futureTotals.length > 0 ? Math.max(...futureTotals) : 0;
+
+  // Vertailu kiinteään sopimukseen. Siirtohinta on sama molemmissa, joten se kumoutuu erotuksesta.
+  const displayCurrentPrice = currentItem ? totalAt(currentItem.price, currentItem.start) : null;
+  const isCurrentPriceHigh = currentItem !== null && currentItem.price >= HIGH_PRICE_THRESHOLD;
+  const priceDiff = currentItem ? currentItem.price + margin - fixedPrice : 0;
+
+  // --- KAAVION DATA JA LABELIT ---
+  const totalItems = hourlyPoints.length;
+  const labelInterval = isLandscape ? 2 : totalItems > 20 ? 4 : 2;
+
+  const labels = hourlyPoints.map((point, index) => {
+    const hours = point.start.getHours();
+    if (hours === 0 && index > 0) return `${point.start.getDate()}.${point.start.getMonth() + 1}.`;
+    if (index % labelInterval === 0 || index === totalItems - 1) return pad2(hours);
     return '';
   });
 
-  const chartData = finalPricesList.length > 0 ? { labels, datasets: [{ data: finalPricesList }] } : null;
+  const chartData = totalItems > 0
+    ? { labels, datasets: [{ data: hourlyPoints.map((p) => p.total) }] }
+    : null;
 
   const computedChartWidth = isLandscape ? width - 40 : width - 32;
-  const computedChartHeight = isLandscape ? height - 170 : 250;
+  const computedChartHeight = isLandscape ? Math.max(height - 170, 150) : 250;
 
   return (
-    <ScrollView 
+    <ScrollView
       contentContainerStyle={[styles.container, isLandscape && styles.containerLandscape]}
       bounces={false}
       keyboardShouldPersistTaps="handled"
+      keyboardDismissMode="on-drag"
     >
       <View style={[styles.headerContainer, isLandscape && styles.headerContainerLandscape]}>
         <Text style={styles.title}>Pörssisähkö Nyt</Text>
-        
+
         <View style={styles.priceRow}>
-          
-          {/* VASEN: Alin & Ylin pörssisähkön kokonaishinta */}
+          {/* VASEN: Alin & Ylin kokonaishinta */}
           {isLandscape && (
             <View style={styles.sideContainerLeft}>
               <Text style={styles.sideLabel}>Alin: <Text style={styles.sideValue}>{minPrice.toFixed(2)}</Text></Text>
@@ -156,15 +248,20 @@ export default function App() {
             </View>
           )}
 
-          {/* KESKELLÄ: Kuluva Pörssisähkö -kokonaishinta */}
+          {/* KESKELLÄ: Kuluvan jakson kokonaishinta */}
           {displayCurrentPrice !== null && (
             <View style={styles.mainPriceContainer}>
-              <Text style={[
-                styles.price, 
-                { color: isCurrentPriceHigh ? RED_COLOR : GREEN_COLOR }, 
-                isLandscape && styles.priceLandscape
-              ]}>
+              <Text
+                style={[
+                  styles.price,
+                  { color: isCurrentPriceHigh ? RED_COLOR : GREEN_COLOR },
+                  isLandscape && styles.priceLandscape,
+                ]}
+              >
                 {displayCurrentPrice.toFixed(2)} c/kWh
+              </Text>
+              <Text style={styles.periodLabel}>
+                {formatTime(currentItem.start)}–{formatTime(currentItem.end)}
               </Text>
             </View>
           )}
@@ -172,11 +269,13 @@ export default function App() {
           {/* OIKEALLA: Erotus kiinteään sopimukseen */}
           {displayCurrentPrice !== null && (
             <View style={styles.sideContainerRight}>
-              <Text style={[
-                styles.diffValue, 
-                { color: priceDiff > 0 ? RED_COLOR : GREEN_COLOR },
-                isLandscape && styles.diffValueLandscape
-              ]}>
+              <Text
+                style={[
+                  styles.diffValue,
+                  { color: priceDiff > 0 ? RED_COLOR : GREEN_COLOR },
+                  isLandscape && styles.diffValueLandscape,
+                ]}
+              >
                 {priceDiff > 0 ? `+${priceDiff.toFixed(2)}` : priceDiff.toFixed(2)} c
               </Text>
               <Text style={styles.diffLabel}>
@@ -184,28 +283,28 @@ export default function App() {
               </Text>
             </View>
           )}
-
         </View>
-        
-        <TouchableOpacity 
-          style={[styles.button, refreshing && styles.buttonDisabled, isCurrentPriceHigh && styles.buttonRed]} 
+
+        <TouchableOpacity
+          style={[styles.button, isCurrentPriceHigh && styles.buttonRed, refreshing && styles.buttonDisabled]}
           onPress={() => fetchPrices(true)}
           disabled={refreshing}
         >
-          <Text style={styles.buttonText}>
-            {refreshing ? 'Päivitetään...' : 'Päivitä'}
-          </Text>
+          <Text style={styles.buttonText}>{refreshing ? 'Päivitetään...' : 'Päivitä'}</Text>
         </TouchableOpacity>
+
+        {lastFetched && <Text style={styles.updatedText}>Haettu {formatTime(lastFetched)}</Text>}
+        {error && <Text style={styles.errorText}>{error}</Text>}
       </View>
 
       {chartData ? (
         <View style={styles.chartContainer}>
-          <Text style={styles.subtitle}>Tulevat tunnit (snt/kWh)</Text>
+          <Text style={styles.subtitle}>Tulevat tunnit, tuntikeskiarvo (snt/kWh)</Text>
           <LineChart
             data={chartData}
             width={computedChartWidth}
             height={computedChartHeight}
-            fromZero={true}
+            fromZero
             chartConfig={{
               backgroundColor: '#ffffff',
               backgroundGradientFrom: '#ffffff',
@@ -213,15 +312,11 @@ export default function App() {
               decimalPlaces: 1,
               color: () => 'rgba(0, 0, 0, 0.2)',
               labelColor: () => 'rgba(0, 0, 0, 0.8)',
-              propsForDots: {
-                r: '3',
-                strokeWidth: '0',
-              },
-              getDotColor: (dataPoint, index) => {
-                const rawPrice = rawPrices[index].price;
-                return rawPrice >= 10 ? RED_COLOR : GREEN_COLOR;
-              }
+              propsForDots: { r: '3', strokeWidth: '0' },
             }}
+            getDotColor={(dataPoint, index) =>
+              hourlyPoints[index] && hourlyPoints[index].spot >= HIGH_PRICE_THRESHOLD ? RED_COLOR : GREEN_COLOR
+            }
             bezier
             style={styles.chart}
           />
@@ -233,52 +328,22 @@ export default function App() {
       {/* ASETUKSET LISÄKULUILLE JA KIINTEÄLLE SOPIMUKSELLE */}
       <View style={styles.settingsContainer}>
         <Text style={styles.settingsTitle}>Omat lisäkulut & Vertailuhinta (snt/kWh)</Text>
-        
-        <View style={styles.inputRow}>
-          <Text style={styles.inputLabel}>Marginaali (komissio):</Text>
-          <TextInput 
-            style={styles.input} 
-            keyboardType="decimal-pad" 
-            value={margin} 
-            onChangeText={setMargin}
-            selectTextOnFocus
-          />
-        </View>
-
-        <View style={styles.inputRow}>
-          <Text style={styles.inputLabel}>Siirtohinta (päivä 07-22):</Text>
-          <TextInput 
-            style={styles.input} 
-            keyboardType="decimal-pad" 
-            value={transferDay} 
-            onChangeText={setTransferDay}
-            selectTextOnFocus
-          />
-        </View>
-
-        <View style={styles.inputRow}>
-          <Text style={styles.inputLabel}>Siirtohinta (yö 22-07):</Text>
-          <TextInput 
-            style={styles.input} 
-            keyboardType="decimal-pad" 
-            value={transferNight} 
-            onChangeText={setTransferNight}
-            selectTextOnFocus
-          />
-        </View>
-
-        <View style={styles.inputRow}>
-          <Text style={styles.inputLabel}>Kiinteä sopimus (energia):</Text>
-          <TextInput 
-            style={styles.input} 
-            keyboardType="decimal-pad" 
-            value={fixedPrice} 
-            onChangeText={setFixedPrice}
-            selectTextOnFocus
-          />
-        </View>
+        <SettingInput label="Marginaali (komissio):" value={settings.margin} onChange={updateSetting('margin')} />
+        <SettingInput
+          label={`Siirtohinta (päivä ${pad2(DAY_START_HOUR)}-${DAY_END_HOUR}):`}
+          value={settings.transferDay}
+          onChange={updateSetting('transferDay')}
+        />
+        <SettingInput
+          label={`Siirtohinta (yö ${DAY_END_HOUR}-${pad2(DAY_START_HOUR)}):`}
+          value={settings.transferNight}
+          onChange={updateSetting('transferNight')}
+        />
+        <SettingInput label="Kiinteä sopimus (energia):" value={settings.fixedPrice} onChange={updateSetting('fixedPrice')} />
+        <TouchableOpacity onPress={() => setSettings(DEFAULT_SETTINGS)}>
+          <Text style={styles.resetText}>Palauta oletusarvot</Text>
+        </TouchableOpacity>
       </View>
-
     </ScrollView>
   );
 }
@@ -336,6 +401,10 @@ const styles = StyleSheet.create({
   priceLandscape: {
     fontSize: 26,
   },
+  periodLabel: {
+    fontSize: 12,
+    color: '#666',
+  },
   sideContainerLeft: {
     alignItems: 'flex-end',
     justifyContent: 'center',
@@ -383,6 +452,11 @@ const styles = StyleSheet.create({
     fontWeight: 'bold',
     fontSize: 14,
   },
+  updatedText: {
+    fontSize: 11,
+    color: '#999',
+    marginTop: 4,
+  },
   chartContainer: {
     alignItems: 'center',
     width: '100%',
@@ -396,9 +470,10 @@ const styles = StyleSheet.create({
     borderRadius: 16,
   },
   errorText: {
-    color: 'red',
-    fontSize: 16,
+    color: RED_COLOR,
+    fontSize: 14,
     textAlign: 'center',
+    marginTop: 4,
   },
   settingsContainer: {
     width: '100%',
@@ -436,5 +511,12 @@ const styles = StyleSheet.create({
     width: 80,
     textAlign: 'right',
     fontSize: 16,
+  },
+  resetText: {
+    color: '#666',
+    fontSize: 13,
+    textAlign: 'right',
+    marginTop: 4,
+    textDecorationLine: 'underline',
   },
 });
